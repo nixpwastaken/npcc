@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# npcc (new project, claude code): scaffold a Claude Code project and open it
+# as a Rex session with agent / dev / shell tabs.
+#
+#   npcc NAME ["one-line description"]
+#
+# Re-running it for an existing project skips the scaffolding and just
+# opens (or reuses) the project's Rex session.
+#
+# Settings come from, in increasing priority:
+#   built-in defaults  <  ~/.config/npcc/config  <  environment variables
+#   (PROJECTS_DIR, NPCC_TEMPLATE)
+set -euo pipefail
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/npcc"
+
+# ---- settings ----------------------------------------------------------------
+env_projects_dir="${PROJECTS_DIR:-}"
+env_template="${NPCC_TEMPLATE:-}"
+
+PROJECTS_DIR="$HOME/Projects"
+TEMPLATE="$CONFIG_DIR/CLAUDE.md"
+GIT_NAME=""
+GIT_EMAIL=""
+AGENT_CMD=(claude)
+
+# shellcheck source=/dev/null
+[ -f "$CONFIG_DIR/config" ] && . "$CONFIG_DIR/config"
+
+[ -n "$env_projects_dir" ] && PROJECTS_DIR="$env_projects_dir"
+[ -n "$env_template" ] && TEMPLATE="$env_template"
+# ------------------------------------------------------------------------------
+
+die() { printf 'npcc: %s\n' "$*" >&2; exit 1; }
+
+[ $# -ge 1 ] || die "usage: npcc NAME [\"one-line description\"]"
+name="$1"
+desc="${2:-What this project is: fill this in.}"
+[[ "$name" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || die "name must be lowercase letters, digits, . _ - (got '$name')"
+for cmd in git rex jq "${AGENT_CMD[0]}"; do
+  command -v "$cmd" >/dev/null || die "'$cmd' is not installed"
+done
+
+dir="$PROJECTS_DIR/$name"
+
+# ---- 1. project folder + git + CLAUDE.md -------------------------------------
+if [ -d "$dir/.git" ]; then
+  echo "• $dir is already a git repo: skipping setup"
+else
+  if [ -e "$dir" ] && [ -n "$(ls -A "$dir")" ]; then
+    die "$dir exists and isn't empty; not touching it"
+  fi
+  [ -f "$TEMPLATE" ] || die "template $TEMPLATE not found (run install.sh from the npcc repo)"
+  mkdir -p "$dir"
+  cd "$dir"
+  git init -q -b main
+  if [ -n "$GIT_NAME" ] && [ -n "$GIT_EMAIL" ]; then
+    git config user.name  "$GIT_NAME"
+    git config user.email "$GIT_EMAIL"
+    author="$GIT_NAME <$GIT_EMAIL>"
+  else
+    echo "• no GIT_NAME/GIT_EMAIL in $CONFIG_DIR/config: using your global git identity"
+    author="$(git config user.name || echo '?') <$(git config user.email || echo '?')>"
+  fi
+
+  t="$(<"$TEMPLATE")"
+  t="${t//\{\{NAME\}\}/$name}"
+  t="${t//\{\{DESCRIPTION\}\}/$desc}"
+  t="${t//\{\{GIT_AUTHOR\}\}/$author}"
+  printf '%s\n' "$t" > CLAUDE.md
+  printf '.DS_Store\nnode_modules/\ndist/\n.env\n.env.*\n' > .gitignore
+
+  git add -A
+  git commit -q -m "Start $name project"
+  echo "• created $dir (git repo, CLAUDE.md, .gitignore, first commit)"
+fi
+
+# ---- 2. Rex session: agent / dev / shell tabs --------------------------------
+session="$(rex ls --json | jq -r --arg n "$name" '.sessions[] | select(.label==$n) | .session_id' | head -n1)"
+if [ -n "$session" ]; then
+  echo "• Rex session '$name' already exists: reusing it"
+else
+  session="$(rex new "$name" -c "$dir" --window agent --json -- "${AGENT_CMD[@]}" | jq -er .session_id)"
+  rex window new dev   -s "$session" -c "$dir" --json >/dev/null
+  rex window new shell -s "$session" -c "$dir" --json >/dev/null
+  echo "• created Rex session '$name' with tabs: agent (${AGENT_CMD[*]}), dev, shell"
+fi
+
+# ---- 3. bring it to the front ------------------------------------------------
+agent_win="$(rex session inspect "$session" --json | jq -r '.windows[] | select(.label=="agent") | .window_id' | head -n1)"
+if [ -n "$agent_win" ]; then rex focus -s "$session" "$agent_win" >/dev/null 2>&1 || true; fi
+
+shown=0
+for client in $(rex client ls --json 2>/dev/null | jq -r '.clients[] | select(.info.kind=="app") | .client_id'); do
+  rex -C "$client" do session.select session_id="$session" >/dev/null 2>&1 && shown=1
+done
+if [ "$shown" = 1 ]; then
+  echo "• switched the Rex app to '$name'"
+else
+  echo "• open '$name' from the Rex session list (turn on Rex → Settings → General → Remote Control to switch automatically)"
+fi
